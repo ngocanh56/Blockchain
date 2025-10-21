@@ -1,0 +1,244 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Tx History Viewer (ETH + ERC20)</title>
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; max-width: 980px; margin: 24px auto; padding: 0 12px; }
+    h2, h3 { margin: 12px 0; }
+    input, button { padding: 8px; font-size: 14px; }
+    label { display: inline-block; margin: 4px 0; }
+    .row { margin: 6px 0; }
+    table { width:100%; border-collapse: collapse; margin-top:12px; }
+    th, td { border:1px solid #e5e7eb; padding:8px; text-align:left; vertical-align: top; }
+    th { background:#f8fafc; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .hint { color:#6b7280; font-size: 13px; }
+    .ok { color: #065f46; }
+    .warn { color: #92400e; }
+    .err { color: #b91c1c; white-space: pre-wrap; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h2>Transaction History Viewer</h2>
+
+  <div class="grid">
+    <label>RPC URL<br>
+      <input id="rpc" value="http://127.0.0.1:8545" size="38">
+      <span class="hint">Hardhat local: http://127.0.0.1:8545</span>
+    </label>
+
+    <label>Address / Public key (0x...)<br>
+      <input id="address" size="44" placeholder="0x... (ví dụ: 0xf39F...2266)">
+    </label>
+
+    <label>Token contract (optional, 0x...)<br>
+      <input id="tokenAddress" size="44" placeholder="0x... để xem ERC20 Transfer">
+    </label>
+
+    <label>Scan last N blocks (ETH txs)<br>
+      <input id="scanBlocks" type="number" value="500" style="width: 120px">
+      <span class="hint">Giảm nếu thấy chậm (local nên để 200–1000)</span>
+    </label>
+  </div>
+
+  <div class="row">
+    <button id="btn">Query history</button>
+    <span id="status" class="hint"></span>
+  </div>
+
+  <h3>ERC-20 Transfers (nếu có token address)</h3>
+  <div id="tokenSection" class="hint">Không nhập token address thì phần này sẽ bỏ qua.</div>
+
+  <h3>ETH Transactions (last N blocks)</h3>
+  <div id="ethSection" class="hint">Chưa quét.</div>
+
+  <script src="https://cdn.jsdelivr.net/npm/ethers@6.9.0/dist/ethers.umd.min.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const rpcInput = $('rpc');
+    const addrInput = $('address');
+    const tokenInput = $('tokenAddress');
+    const nBlocksInput = $('scanBlocks');
+    const btn = $('btn');
+    const statusEl = $('status');
+    const tokenEl = $('tokenSection');
+    const ethEl = $('ethSection');
+
+    function short(a){ return a ? (a.slice(0, 10) + '...' + a.slice(-8)) : ''; }
+
+    async function queryERC20(provider, tokenAddr, addr) {
+      tokenEl.innerHTML = 'Đang tải token info và Transfer events...';
+      try {
+        const tokenAbi = [
+          "event Transfer(address indexed from, address indexed to, uint256 value)",
+          "function name() view returns (string)",
+          "function symbol() view returns (string)",
+          "function decimals() view returns (uint8)"
+        ];
+        const token = new ethers.Contract(tokenAddr, tokenAbi, provider);
+
+        // metadata
+        const [name, symbol, decimals] = await Promise.all([
+          token.name().catch(()=>null),
+          token.symbol().catch(()=>null),
+          token.decimals().catch(()=>18),
+        ]);
+
+        const latest = await provider.getBlockNumber();
+        const fromBlock = Math.max(0, latest - 20000); // cửa sổ mặc định 20k block (local là dư)
+        // Hai filter: từ addr và đến addr
+        const fFrom = token.filters.Transfer(addr, null);
+        const fTo   = token.filters.Transfer(null, addr);
+
+        const [evFrom, evTo] = await Promise.all([
+          token.queryFilter(fFrom, fromBlock, latest),
+          token.queryFilter(fTo,   fromBlock, latest),
+        ]);
+
+        // Gộp + sort + loại trùng (nếu có)
+        const mapKey = new Set();
+        const evs = evFrom.concat(evTo).filter(e => {
+          const k = e.transactionHash + '_' + e.logIndex;
+          if (mapKey.has(k)) return false;
+          mapKey.add(k);
+          return true;
+        }).map(e => ({
+          txHash: e.transactionHash,
+          block: e.blockNumber,
+          from: e.args.from,
+          to: e.args.to,
+          value: e.args.value
+        })).sort((a,b)=> (a.block||0) - (b.block||0));
+
+        if (evs.length === 0) {
+          tokenEl.innerHTML = `<div class="warn">Không thấy Transfer của ${short(addr)} trong ${symbol||'token'} (quét ${latest - fromBlock + 1} block gần nhất).</div>`;
+          return;
+        }
+
+        const rows = evs.map(e => `<tr>
+          <td class="mono">${short(e.txHash)}</td>
+          <td>${e.block}</td>
+          <td class="mono">${short(e.from)}</td>
+          <td class="mono">${short(e.to)}</td>
+          <td>${Number(ethers.formatUnits(e.value, decimals)).toLocaleString()}</td>
+        </tr>`).join('');
+
+        tokenEl.innerHTML = `
+          <div><b>${name||'Unknown'} (${symbol||'ERC20'})</b> — ${evs.length} Transfer event(s)</div>
+          <table>
+            <thead><tr><th>txHash</th><th>block</th><th>from</th><th>to</th><th>amount</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>`;
+      } catch (err) {
+        console.error(err);
+        tokenEl.innerHTML = `<div class="err">[ERC20] ${err && err.message ? err.message : String(err)}</div>`;
+      }
+    }
+
+    async function queryETH(provider, addr, scanN) {
+      ethEl.innerHTML = 'Đang quét block và lọc giao dịch...';
+      try {
+        const latest = await provider.getBlockNumber();
+        const start = Math.max(0, latest - scanN);
+        const target = addr.toLowerCase();
+        const matches = [];
+
+        // ethers v6: getBlock(number, includeTransactions=true)
+        for (let i = latest; i >= start; --i) {
+          const block = await provider.getBlock(i, true);
+          if (!block || !block.transactions) continue;
+
+          for (const tx of block.transactions) {
+            const from = tx.from?.toLowerCase();
+            const to = tx.to?.toLowerCase();
+            if (from === target || to === target) {
+              matches.push({
+                txHash: tx.hash,
+                block: block.number,
+                from: tx.from,
+                to: tx.to,
+                value: ethers.formatEther(tx.value),
+                gasPrice: tx.gasPrice ? ethers.formatUnits(tx.gasPrice, 'gwei') : null
+              });
+            }
+          }
+          if (i % 50 === 0) await new Promise(r => setTimeout(r, 1)); // tiny yield
+        }
+
+        if (matches.length === 0) {
+          ethEl.innerHTML = `<div class="warn">Không thấy ETH txs của ${short(addr)} trong ${scanN} block gần nhất (latest = ${latest}).</div>`;
+          return;
+        }
+
+        matches.sort((a,b)=> a.block - b.block);
+        const rows = matches.map(m => `<tr>
+          <td class="mono">${short(m.txHash)}</td>
+          <td>${m.block}</td>
+          <td class="mono">${short(m.from||'')}</td>
+          <td class="mono">${short(m.to||'')}</td>
+          <td>${Number(m.value).toLocaleString()} ETH</td>
+          <td>${m.gasPrice ? (Number(m.gasPrice).toLocaleString() + ' gwei') : ''}</td>
+        </tr>`).join('');
+
+        ethEl.innerHTML = `
+          <div>Found ${matches.length} tx(s) in last ${scanN} blocks</div>
+          <table>
+            <thead><tr><th>txHash</th><th>block</th><th>from</th><th>to</th><th>value</th><th>gasPrice</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>`;
+      } catch (err) {
+        console.error(err);
+        ethEl.innerHTML = `<div class="err">[ETH] ${err && err.message ? err.message : String(err)}</div>`;
+      }
+    }
+
+    btn.addEventListener('click', async () => {
+      statusEl.textContent = '';
+      tokenEl.textContent = '';
+      ethEl.textContent = '';
+
+      const rpc = rpcInput.value.trim();
+      const addr = addrInput.value.trim();
+      const tokenAddr = tokenInput.value.trim();
+      const scanN = Math.max(0, parseInt(nBlocksInput.value) || 0);
+
+      if (!ethers.isAddress(addr)) {
+        ethEl.innerHTML = `<span class="err">Address không hợp lệ: ${addr || '(trống)'}</span>`;
+        return;
+      }
+
+      statusEl.textContent = 'Kết nối RPC...';
+      let provider;
+      try {
+        provider = new ethers.JsonRpcProvider(rpc);
+        await provider.getBlockNumber(); // ping
+      } catch (e) {
+        statusEl.textContent = '';
+        ethEl.innerHTML = `<span class="err">Không kết nối được RPC: ${e && e.message ? e.message : String(e)}</span>`;
+        return;
+      }
+
+      statusEl.textContent = 'Đang truy vấn...';
+
+      // ERC20 (optional)
+      if (tokenAddr) {
+        if (!ethers.isAddress(tokenAddr)) {
+          tokenEl.innerHTML = `<span class="err">Token address không hợp lệ: ${tokenAddr}</span>`;
+        } else {
+          await queryERC20(provider, tokenAddr, addr);
+        }
+      } else {
+        tokenEl.innerHTML = `<span class="hint">Bỏ trống token address nếu không cần xem ERC-20.</span>`;
+      }
+
+      // ETH txs
+      await queryETH(provider, addr, scanN);
+
+      statusEl.textContent = 'Xong.';
+    });
+  </script>
+</body>
+</html>
